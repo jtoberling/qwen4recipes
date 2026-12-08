@@ -1,0 +1,122 @@
+# Recipe: RadixArk/Qwen4-35B-A3B-NVFP4 on one DGX Spark (GB10), b12x stack
+# Converted 1:1 from runme.sh (2026-12-04). Same image, same flags, same env.
+#
+# Prerequisite (unchanged): build_view.py must have produced ./model_view
+#   python3 build_view.py \
+#     /data/models/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7/ \
+#     /usr/src/gb10-recipes/2026-12-04_Qwen4-35B-A3B-NVFP4_b12x/model_view
+#
+# Why `model:` is an absolute path: the checkpoint announces
+# `qwen4_moe` / Qwen4MoeForConditionalGeneration, which this image does not
+# register (it knows only qwen4_exp). build_view.py renames the three model_type
+# fields and `architectures` in a rewritten config.json and symlinks the rest,
+# so the 47 GB stays where it is. Serving the view instead of the snapshot is
+# what makes the checkpoint speak the dialect the kernels expect.
+# An absolute `model:` is sparkrun's identity-mount surface: the directory is
+# bind-mounted at the same path and served from directly, no download.
+recipe_version: "2"
+
+model: /usr/src/gb10-recipes/2026-12-04_Qwen4-35B-A3B-NVFP4_b12x/model_view
+runtime: vllm
+container: eugr/spark-vllm:patched-2026-12-04
+
+metadata:
+  description: >-
+    Qwen4-35B-A3B NVFP4 (RadixArk) on a single DGX Spark: 40 layers, 256 experts /
+    8 active, hybrid linear+full attention, hyper-connections, PLE ngram memory,
+    1-layer MTP draft. NVFP4 W4A4 experts with FP8 PLE. Served through the b12x
+    linear backend on the locally patched spark-vllm image. Single node.
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  # Two aliases, as runme.sh had them. Legal for `vllm serve`, but a benchmark
+  # forwarding this string verbatim as one model id gets HTTP 404 — pass
+  # `-o served_model_name=qwen` when benchmarking (speedtest.sh does).
+  served_model_name: "qwen Qwen4-35B-A3B-NVFP4"
+  tensor_parallel: 1
+  pipeline_parallel: 1
+  gpu_memory_utilization: 0.65
+  max_model_len: 512000
+  max_num_seqs: 8
+  max_num_batched_tokens: 4096
+  block_size: 16
+  kv_cache_dtype: fp8
+  quantization: modelopt_mixed
+  load_format: fastsafetensors
+  reasoning_parser: qwen3
+  tool_call_parser: qwen3_xml
+  speculative_config: '{"method":"mtp","num_speculative_tokens":3}'
+  compilation_config: '{"pass_config":{"fuse_act_quant":true}}'
+  generation_config_override: '{"temperature": 0.6, "top_p": 0.9, "top_k": 25, "repetition_penalty": 1.15}'
+  chat_template_kwargs: '{"reasoning_effort":"low"}'
+  limit_mm_per_prompt: '{"image":2,"video":1}'
+
+# Every knob runme.sh exported, minus CUTE_DSL_ARCH: sparkrun's dgx_spark
+# platform tier already publishes CUTE_DSL_ARCH=sm_121a for vllm on this
+# hardware, so restating it would only pin it on non-Spark hosts too.
+# AOT / mega-artifact are the compiled b12x path; the B12X_* and VLLM_B12X_*
+# ones steer the NVFP4 MoE and the W4A16 prefill. SAFETENSORS_FAST_GPU pairs
+# with --load-format fastsafetensors.
+env:
+  B12X_DISK_BACKEND: "io_uring"
+  VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+  VLLM_SSM_CONV_STATE_LAYOUT: "DS"
+  VLLM_USE_AOT_COMPILE: "1"
+  VLLM_USE_MEGA_AOT_ARTIFACT: "1"
+  B12X_POLICY_MODE: "auto"
+  VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE: "w13"
+  VLLM_B12X_MOE_FP4_FORCE_A16: "1"
+  B12X_W4A16_A4_PREFILL: "1"
+  SAFETENSORS_FAST_GPU: "1"
+
+# Structured mounts, replacing runme.sh's -v flags. Trust-gated: these expose
+# host paths to the container, so launch with --trust (or from a trusted recipe).
+#   /data           — every symlink in model_view resolves into here
+#   sitecustomize   — the image patch, mounted over the interpreter's site file
+#   b12x cache      — sparkrun's runtime_cache covers vllm/triton/flashinfer,
+#                     but not the b12x tree
+executor_config:
+  volumes:
+    - "/data:/data"
+    - "/usr/src/gb10-recipes/2026-12-04_Qwen4-35B-A3B-NVFP4_b12x/sitecustomize.py:/etc/python3.12/sitecustomize.py"
+    - "/data/cache/b12x:/root/.cache/.b12x"
+  ulimit:
+    - "memlock=-1:-1"
+    - "stack=67108864:67108864"
+  # sparkrun defaults already cover --gpus all, --network host, privileged
+  # (=> seccomp/apparmor unconfined) and a 25gb /dev/shm; runme.sh asked 16g.
+  shm_size: 16gb
+
+command: |
+  taskset -c 5-9,15-19 \
+  vllm serve {model} \
+    --served-model-name {served_model_name} \
+    --host {host} \
+    --port {port} \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --trust-remote-code \
+    --tensor-parallel-size {tensor_parallel} \
+    --pipeline-parallel-size {pipeline_parallel} \
+    --enable-prefix-caching \
+    --enable-chunked-prefill \
+    --dtype bfloat16 \
+    --kv-cache-dtype {kv_cache_dtype} \
+    --quantization {quantization} \
+    --block-size {block_size} \
+    --load-format {load_format} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --speculative-config '{speculative_config}' \
+    --linear-backend b12x \
+    --no-enable-flashinfer-autotune \
+    --reasoning-parser {reasoning_parser} \
+    --tool-call-parser {tool_call_parser} \
+    --enable-auto-tool-choice \
+    --compilation-config '{compilation_config}' \
+    --override-generation-config '{generation_config_override}' \
+    --default-chat-template-kwargs '{chat_template_kwargs}' \
+    --allowed-local-media-path '/' \
+    --limit-mm-per-prompt '{limit_mm_per_prompt}' \
+    --chat-template {model}/tokenizer-compat/chat_template.jinja

@@ -1,0 +1,139 @@
+recipe_version: "2"
+model: cfkydev/Qwen4-35B-A3B-NVFP4-DGX-Spark
+runtime: sglang
+container: lmsysorg/sglang:qwen4
+min_nodes: 1
+max_nodes: 1
+
+# Converts models/Qwen4-35B-A3B-NVFP4-DGX-Spark/serve_1x_spark.sh (single-node
+# SGLang launch) to the sparkrun recipe schema. Speculative decoding uses the
+# checkpoint's built-in MTP head (NEXTN) — no separate draft model, so no draft
+# KV pool competing with the target pool. The SM121 kernel overrides ship in
+# the qwen4-sm121-kernels mod. Target load: 512K context x 4-8 parallel
+# sessions, hence FP8 KV cache + FP8 QSA indexer and an uncapped (auto-sized)
+# KV pool.
+metadata:
+  description: >-
+    Qwen4-35B-A3B mixed-precision NVFP4 checkpoint on a single DGX Spark
+    (GB10 / sm_121) served by SGLang with built-in MTP/NEXTN speculative
+    decoding (3 steps / top-k 1 / 4 draft tokens) and the SM121-tuned
+    GDN/HC/QSA kernels. FP8 KV cache + FP8 QSA indexer for 4-8 concurrent
+    sessions of varying length (up to 512K each). Targets sparkrun 0.4.2.
+  model_url: https://huggingface.co/cfkydev/Qwen4-35B-A3B-NVFP4-DGX-Spark
+  model_params: "35B"
+  model_dtype: nvfp4
+  kv_dtype: fp8_e4m3
+
+mods:
+  - qwen4-sm121-kernels
+
+# Machine-specific HuggingFace cache: root that already holds the models
+# (sparkrun appends /hub/ internally and mounts it at /cache/huggingface in
+# the container). ADJUST BOTH PATHS to wherever your hub cache lives; the
+# recipe is otherwise self-contained and needs no global sparkrun config.
+cluster_config:
+  remote_cache_dir: /data/models/huggingface
+  local_cache_dir: /data/models/huggingface
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  served_model_name: qwen
+  gpu_memory_utilization: 0.65
+  # fp8 KV halves the pool footprint vs bf16 — required for 4-8 concurrent
+  # sessions; declared here (not hardcoded in command) so sparkrun's KV-sizing
+  # and -o kv_cache_dtype=... see it.
+  kv_cache_dtype: fp8_e4m3
+  max_model_len: 524288
+  # max_total_tokens intentionally UNSET: a value caps the KV pool at that many
+  # tokens (the old 524288 = exactly one 512K session). Unset, sglang auto-sizes
+  # the pool from the memory fraction (~7M tokens with fp8 KV) and allocates
+  # dynamically per request, so 4-8 concurrent sessions of mixed length fit
+  # without guessing a fixed aggregate. Do not re-pin it below your real load.
+  max_mamba_cache_size: 256
+  max_num_seqs: 8
+  # 8192 = de-facto DGX Spark community value (NVIDIA forum DFlash2 thread uses
+  # it in every config). NOTE: the fast CuTe-DSL/flashinfer GDN prefill kernel
+  # is SM10x-only (tcgen05) and its auto-select explicitly excludes sm_12x, so
+  # GDN prefill on GB10 stays on the Triton FLA chunk kernel whatever this is.
+  chunked_prefill: 8192
+  cuda_graph_max_bs_decode: 8
+  cuda_graph_max_bs_prefill: 8
+  speculative_algorithm: NEXTN
+  reasoning_parser: qwen4
+  tool_call_parser: qwen4
+  trust_remote_code: true
+
+env:
+  # SM121 kernel toggles (verified stack; all on except FP8 HC-mix)
+  QWEN4_INT8_HC_MIX: "1"
+  QWEN4_FP8_HC_MIX: "0"
+  QWEN4_BF16_SPLITK_HC_MIX: "1"
+  QWEN4_SM121_SMALL_GEMM: "1"
+  QWEN4_SM121_HC_COMBINE_NORM: "1"
+  QWEN4_SM121_GDN_NORM_FP8: "1"
+  # Opt-in prefill MoE (author's hybrid NVFP4 W4A4 CUTLASS prefill path): the
+  # patch ships in the qwen4-sm121-kernels mod (sitecustomize), NOT in the
+  # sglang image. All its dependencies were verified present in
+  # lmsysorg/sglang:qwen4 on 2026-12-08 (flashinfer 0.7.4 cutlass_fused_moe +
+  # ActivationType, StandardCombineInput, modelopt_quant
+  # ModelOptNvFp4FusedMoEMethod/_compute_gemm1_alphas/swizzle_blockscale,
+  # _moe_runner_backend.is_marlin). Author keeps it OFF by default on 1x Spark:
+  # it keeps a [Up, Gate] CUTLASS weight view (~18 GB) alongside the Marlin
+  # weights — claimed +29-37% cold prefill at 128K-1M, zero decode regression.
+  # That 18 GB view is OUTSIDE sparkrun's KV sizing: enable only with real
+  # memory headroom (target load is 4-8 x 512K sessions, mem-fraction 0.7).
+  #QWEN4_HYBRID_CUTLASS_PREFILL_MOE: "1"
+  #QWEN4_HYBRID_CUTLASS_PREFILL_MOE_MIN_M: "256"
+  # SM121 codegen targets
+  TORCH_CUDA_ARCH_LIST: "12.1a"
+  FLASHINFER_CUDA_ARCH_LIST: "12.1a"
+  FLASHINFER_DISABLE_VERSION_CHECK: "1"
+  # Compile parallelism: 20 cores / ~31 GiB free RAM budget. nvcc ~1-2 GB per
+  # job, inductor workers lighter; startup-phase peak stays well under budget.
+  # Library defaults: MAX_JOBS unset (ninja ~#cores), FLASHINFER_NVCC_THREADS=1,
+  # TORCHINDUCTOR_COMPILE_THREADS=min(32,#cores). Values below are the tuned
+  # middle ground — raise further only if cold-start RAM headroom allows.
+  MAX_JOBS: "4"
+  FLASHINFER_NVCC_THREADS: "4"
+  TORCHINDUCTOR_COMPILE_THREADS: "8"
+  # SGLANG_ENABLE_JIT_DEEPGEMM defaults to True upstream; disabled because the
+  # DeepGEMM JIT path is not used on sm_121 (verified stack).
+  SGLANG_ENABLE_JIT_DEEPGEMM: "false"
+  # Model is pre-distributed by sparkrun; serve fully offline
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+
+readiness:
+  inference: true
+  inference_timeout_s: 1800
+
+command: |
+  sglang serve \
+    --model-path {model} \
+    --served-model-name {served_model_name} \
+    --host {host} \
+    --port {port} \
+    --tp-size {tensor_parallel} \
+    --mem-fraction-static {gpu_memory_utilization} \
+    --max-mamba-cache-size {max_mamba_cache_size} \
+    --max-running-requests {max_num_seqs} \
+    --cuda-graph-max-bs-decode {cuda_graph_max_bs_decode} \
+    --cuda-graph-max-bs-prefill {cuda_graph_max_bs_prefill} \
+    --context-length {max_model_len} \
+    --chunked-prefill-size {chunked_prefill} \
+    --kv-cache-dtype {kv_cache_dtype} \
+    --qsa-indexer-dtype fp8_e4m3 \
+    --no-ple-offload-embedding \
+    --speculative-algorithm {speculative_algorithm} \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+    --trust-remote-code \
+    --reasoning-parser {reasoning_parser} \
+    --tool-call-parser {tool_call_parser} \
+    --enable-metrics \
+    --enable-cache-report \
+    --stream-response-default-include-usage \
+    --sleep-on-idle

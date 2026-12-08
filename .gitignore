@@ -1,0 +1,10 @@
+# Local env file with machine-specific values (IPs, paths) — repo is public
+env
+.env
+
+# Locally built model view: symlinks into /data/models/huggingface, broken outside this machine
+2026-12-04_Qwen4-35B-A3B-NVFP4/model_view/
+
+# Python junk
+__pycache__/
+*.pyc
