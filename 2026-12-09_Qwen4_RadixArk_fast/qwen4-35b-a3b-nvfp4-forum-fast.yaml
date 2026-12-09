@@ -1,0 +1,167 @@
+# Qwen4-35B-A3B-NVFP4 on a single DGX Spark (GB10) — the NVIDIA forum recipe.
+#
+#   "Qwen4-35B-A3B on one DGX Spark: 354 tok/s at c10, 106 tok/s @ 100K, with
+#    anti-loop sampling on stock vLLM image + DFlash2, Rust frontend"
+#   https://forums.developer.nvidia.com/t/391684
+#
+# The forum post needed two source-level patches to the installed vLLM. Running
+# the patched myllmbox image below, only ONE of them is still applied as a mod:
+# the DFlash2 taps are already baked into that image, so re-applying them would
+# abort the container (its pinned hashes no longer match).
+#
+# Machine-specific paths live in cluster_config: at the bottom — that is the only
+# block to edit when copying this recipe to another box.
+#
+# Measured 2026-12-09 with llama-benchy 0.4.0 via tool-eval-bench; see
+# baseline.md Part 3. pp2048 c1 6,220–6,595 tok/s, tg128 c1 91.8–93.6,
+# tg128 c16 419.7 total.
+
+recipe_version: "2"
+description: >-
+  RadixArk/Qwen4-35B-A3B-NVFP4 (35B total, 3B active MoE, multimodal, native
+  context up to 1,048,576 tokens) on one DGX Spark: online NVFP4 weight
+  quantisation, DFlash2 speculative decoding at k=7, nvfp4 KV cache, MBX dynamic
+  draft depth, and anti-loop sampling.
+
+model: RadixArk/Qwen4-35B-A3B-NVFP4
+
+# myllmbox's patched build of vLLM main f247de72b — the same vLLM commit as the
+# stock qwen4 image, plus DFlash2 taps for Qwen4, NVFP4 KV on GB10, dynamic draft
+# depth in full CUDA graphs, GB10-tuned GEMM plans and a fused hyper-connection
+# kernel. Those patches are what the flags below rely on (notably nvfp4 KV).
+container: myllmbox/qwen4-35b-a3b-vllm:v1.1@sha256:1165ebc90b8e0b4aadcf381649a51fc00723a58168e7f31b7bd1373b69ee9e6b
+
+max_nodes: 1
+
+mods:
+  # Turns the stock "think forever" default into a capped one, which is what
+  # stopped the forum author's long xhigh runs from looping. thinking_budget.py
+  # is byte-identical to the stock image, so this patch applies unchanged.
+  #
+  # The DFlash2 taps mod is NOT used: this image already carries that change
+  # (config.py marks it "MBX 61"), and its pinned hashes no longer match, so the
+  # old script would abort the container at boot.
+  - mods/qwen4-thinking-budget
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  served_model_name: qwen
+  kv_cache_dtype: nvfp4             # the KV format the model is trained for;
+                                    # only usable because this image patches the
+                                    # CAKE QSA kernels in for sm_121a
+  gpu_memory_utilization: 0.72      # their recipe runs 0.80 on a dedicated box;
+                                    # 0.72 keeps room for the sibling servers
+                                    # while still fitting the n-gram table in GPU
+  max_model_len: 512000             # NOT a limit: config.json declares
+                                    # max_position_embeddings 1048576 and the
+                                    # RadixArk card says "Native context length
+                                    # up to 1,048,576 tokens". The 262144 in the
+                                    # forum post is an operating choice copied
+                                    # from a KV-sizing doc. What bounds this
+                                    # value is KV memory, not correctness: each
+                                    # 512K sequence needs ~5 GiB of nvfp4-freed
+                                    # headroom, so more room here means fewer
+                                    # concurrent long requests fit.
+  max_num_seqs: 16
+  max_num_batched_tokens: 32768     # with a drafter loaded vLLM otherwise drops
+                                    # this to 2048 and c10 throughput halves.
+                                    # NOTE: the encoder budget equals this value,
+                                    # so it also caps one image at 32768 vision
+                                    # tokens (~33.5 MP). That is why max_pixels
+                                    # below sits at 33.0 MP: a true 600 DPI A4
+                                    # scan is ~34.8 MP / ~34k tokens and cannot
+                                    # fit. 33.0 MP is ~585 DPI.
+  block_size: 1344                  # the QSA ring capacity (12) must divide the
+                                    # page; 1344 = 12 x 112 (their tested value)
+  num_speculative_tokens: 7         # the drafter's trained block size is 8
+
+env:
+  # The Rust frontend refuses --generation-config <path>, so sampling defaults go
+  # on the command line instead (see override-generation-config below).
+  VLLM_USE_RUST_FRONTEND: "1"
+  VLLM_MARLIN_USE_ATOMIC_ADD: "1"   # Marlin small-N fast path
+  HF_HUB_OFFLINE: "1"               # never hit the network: the drafter must
+                                    # resolve from the mounted cache
+  QWEN4_DEFAULT_THINKING_BUDGET: "65536"   # read by mods/qwen4-thinking-budget;
+                                           # 0 restores stock unlimited thinking
+
+  # --- myllmbox image patches (MBX_*) ---
+  MBX_DEPTH_MODE: dynamic            # draft depth per request from its recent
+                                     # acceptance; "off" = always 7
+  MBX_DEPTH_MIN: "2"                 # code climbs to 7, free prose settles near 3
+  MBX_DEPTH_START: "7"
+  MBX_DEPTH_WINDOW: "48"             # steps of history per decision
+  MBX_DEPTH_PROMOTE: "35,20"         # +2 / +1 depth above this % acceptance
+  MBX_DEPTH_DEMOTE: "8,4"            # -1 / -2 depth below this %
+  MBX_DEPTH_CEIL: "[4 -> 6, 8 -> 5]" # deepest draft by live requests
+  MBX_DEPTH_SYNCFREE: "1"            # draft-depth bookkeeping stays on the GPU
+  MBX_DFLASH_DRAFT_HEAD: nvfp4       # scores candidates with an NVFP4 head copy
+                                     # (0.27 GB instead of 1 GB per step); the
+                                     # model still verifies with the bf16 head
+  TORCH_CUDA_ARCH_LIST: "12.1a"
+  FLASHINFER_CUDA_ARCH_LIST: "12.1a"
+  # PYTORCH_CUDA_ALLOC_CONF is deliberately absent: sparkrun's platform tier
+  # already publishes expandable_segments:True for vllm on gb10.
+  MALLOC_MMAP_THRESHOLD_: "65536"    # glibc returns big freed blocks at once
+  MALLOC_TRIM_THRESHOLD_: "131072"
+  PYTHONUNBUFFERED: "1"
+  
+# Prevent image's own entrypoint  
+executor_config:
+  entrypoint: ""  
+
+# Pinned to the 10 Cortex-X925 cores (5-9, 15-19 run at 3.9 GHz; 0-4 and 10-14
+# are 2.8 GHz A725). Measured as noise twice — the forum author found no change,
+# and this repo's T40 got 65.75 vs 65.89 tok/s — because decode is bound by
+# memory bandwidth, not by the CPU. Kept as an A/B knob; delete the taskset
+# prefix to compare. sparkrun has no cpuset field, hence the command prefix.
+command: |
+  taskset -c 5-9,15-19 vllm serve {model} \
+    --served-model-name {served_name} \
+    --host {host} \
+    --port {port} \
+    --trust-remote-code \
+    --allowed-origins '["*"]' \
+    --limit-mm-per-prompt '{"image":2,"video":1}' \
+    --mm-processor-kwargs '{"max_pixels":33000000}' \
+    --dtype bfloat16 \
+    --kv-cache-dtype {kv_cache_dtype} \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --async-scheduling \
+    --enable-prompt-tokens-details \
+    --block-size {block_size} \
+    --tool-call-parser qwen4 \
+    --reasoning-parser qwen4 \
+    --attention-config.indexer_kv_dtype fp8 \
+    --engram-config '{"cpu_offload":false}' \
+    --disable-flashinfer-autotune \
+    --quantization-config '{"targets":{"re:.*\\.linear_attn\\.(in_proj_qkvz|out_proj)$":"nvfp4_weight_only","re:.*\\.mlp\\.shared_expert\\.(gate_up_proj|down_proj)$":"nvfp4_weight_only","re:.*\\.self_attn\\.(qkv_proj|o_proj)$":"fp8_per_channel"}}' \
+    --enable-prefix-caching \
+    --moe-backend marlin \
+    --generation-config vllm \
+    --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"min_p":0.05}' \
+    --enable-chunked-prefill \
+    --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
+    --mamba-ssm-cache-dtype bfloat16 \
+    --speculative-config '{"method":"dflash","model":"RadixArk/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":{num_speculative_tokens},"rejection_sample_method":"block","draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16"}' \
+    --default-chat-template-kwargs '{"reasoning_effort":"xhigh"}'
+
+# --- machine-specific: the only block to edit on another box -----------------
+cluster_config:
+  # Hugging Face cache on this machine. This must be the HF_HOME-level
+  # directory (the one containing hub/, modules/, xet/), NOT the hub/ subdir:
+  # sparkrun mounts it at /cache/huggingface and exports
+  # HF_HUB_CACHE=/cache/huggingface/hub. Pointing this at .../huggingface/hub
+  # puts models--* directly under /cache/huggingface, so $HF_HUB_CACHE names a
+  # path that does not exist — and with HF_HUB_OFFLINE=1 the drafter then fails
+  # to resolve instead of quietly downloading.
+  remote_cache_dir: /data/models/huggingface
+  local_cache_dir: /data/models/huggingface
+  
+  # Pre-placed weights: when set, sparkrun skips download and distribution and
+  # mounts this directory instead. Comment out to let sparkrun fetch the model.
+  #resolved_model_path: /data/models/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7
