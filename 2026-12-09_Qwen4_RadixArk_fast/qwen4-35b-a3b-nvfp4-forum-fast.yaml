@@ -1,8 +1,14 @@
 # Qwen4-35B-A3B-NVFP4 on a single DGX Spark (GB10) — the NVIDIA forum recipe.
+# https://github.com/jtoberling/qwen4recipes/blob/main/2026-12-09_Qwen4_RadixArk_fast/
 #
+# Original1: 
+#   https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark
+#
+# Original2: 
 #   "Qwen4-35B-A3B on one DGX Spark: 354 tok/s at c10, 106 tok/s @ 100K, with
 #    anti-loop sampling on stock vLLM image + DFlash2, Rust frontend"
 #   https://forums.developer.nvidia.com/t/391684
+#   https://forums.developer.nvidia.com/t/qwen4-35b-a3b-on-one-dgx-spark-354-tok-s-at-c10-106-tok-s-100k-with-anti-loop-sampling-on-stock-vllm-image-dflash2-rust-frontend/391684
 #
 # The forum post needed two source-level patches to the installed vLLM. Running
 # the patched myllmbox image below, only ONE of them is still applied as a mod:
